@@ -1,6 +1,5 @@
 """Экран тренировки: псевдослова, метрики в реальном времени, клавиатура."""
 
-import random
 import time
 
 from textual.app import ComposeResult
@@ -9,14 +8,10 @@ from textual.containers import Center, Container, Horizontal, Vertical
 from textual.events import Key
 from textual.widgets import Footer, Label, Static
 
+from core.generator import INITIAL_KEYS, PseudowordGenerator
+from core.metrics import SessionMetrics, format_duration
 from screens.base import BaseScreen
 from widgets import KeyboardHeatmap
-
-# Стартовые наборы клавиш (адаптивная разблокировка — недели 5–6 по ТЗ)
-UNLOCKED_KEYS = {
-    "en": ["f", "j", "d", "k"],
-    "ru": ["а", "о", "и", "м", "н"],
-}
 
 # (режим, длительность в секундах); F2 переключает по кругу
 MODES = [("quick", 60), ("quick", 120), ("quick", 180), ("target", 0)]
@@ -52,6 +47,10 @@ class PracticeScreen(BaseScreen):
         align: center middle;
     }
     .metric { margin: 0 2; }
+    #dynamics {
+        width: 100%; height: auto;
+        text-align: center;
+    }
     #keyboard-row {
         width: 100%; height: auto;
         margin-top: 1;
@@ -70,7 +69,6 @@ class PracticeScreen(BaseScreen):
     ]
 
     def compose(self) -> ComposeResult:
-        # Container имеет явную ширину 100% — проценты детей резолвятся корректно
         with Container(id="practice-container"):
             with Vertical(id="practice-wrapper"):
                 yield Label("", id="mode-label", classes="text-muted")
@@ -81,6 +79,7 @@ class PracticeScreen(BaseScreen):
                     yield Label("Accuracy: 100%", id="m-acc", classes="metric")
                     yield Label("Errors: 0", id="m-err", classes="metric")
                     yield Label("0:00", id="m-time", classes="metric")
+                yield Label("avg keystroke: —", id="dynamics", classes="text-muted")
                 with Center(id="keyboard-row"):
                     yield KeyboardHeatmap(id="practice-keyboard")
                 yield Label(
@@ -92,7 +91,10 @@ class PracticeScreen(BaseScreen):
     def on_mount(self) -> None:
         super().on_mount()
         self.language = self.app.settings["language"]
-        self.unlocked = list(UNLOCKED_KEYS[self.language])
+        self.unlocked = list(INITIAL_KEYS[self.language])
+        # TODO: веса уверенности из core/adaptive.py (ТЗ, недели 5–6)
+        self.weights: dict[str, float] = {}
+        self.generator = PseudowordGenerator(self.language)
         self.mode_index = 0
 
         keyboard = self.query_one("#practice-keyboard", KeyboardHeatmap)
@@ -106,29 +108,19 @@ class PracticeScreen(BaseScreen):
     # ---------- Сессия ----------
 
     def _generate_text(self, words: int = 60) -> str:
-        # TODO: заменить на генератор псевдослов на цепях Маркова (ТЗ, недели 3–4)
-        return " ".join(
-            "".join(random.choices(self.unlocked, k=random.randint(3, 6)))
-            for _ in range(words)
-        )
+        return self.generator.generate_text(self.unlocked, self.weights, words=words)
 
     def _reset_session(self) -> None:
+        self.metrics = SessionMetrics()
         self.text = self._generate_text()
         self.pos = 0
-        self.results: list[bool] = []       # правильность каждого набранного символа
-        self.correct = 0
-        self.errors = 0
-        self.backspaces = 0
-        self.start_time: float | None = None  # таймер стартует с первого нажатия
+        self.results: list[bool] = []   # правильность символов для отрисовки
         self.finished = False
         self.query_one("#practice-hint", Label).update(
             "type to start · esc back · ctrl+r restart · f2 mode"
         )
         self._update_mode_label()
         self._refresh_ui()
-
-    def _elapsed(self) -> float:
-        return 0.0 if self.start_time is None else time.monotonic() - self.start_time
 
     # ---------- Ввод ----------
 
@@ -141,7 +133,7 @@ class PracticeScreen(BaseScreen):
             if self.pos > 0:
                 self.pos -= 1
                 self.results.pop()
-                self.backspaces += 1
+                self.metrics.record_backspace(time.monotonic())
                 self._refresh_ui()
             return
 
@@ -149,15 +141,9 @@ class PracticeScreen(BaseScreen):
             return
         event.stop()
 
-        if self.start_time is None:
-            self.start_time = time.monotonic()
-
-        is_correct = event.character == self.text[self.pos]
+        expected = self.text[self.pos]
+        is_correct = self.metrics.record(event.character, expected, time.monotonic())
         self.results.append(is_correct)
-        if is_correct:
-            self.correct += 1
-        else:
-            self.errors += 1
         self.pos += 1
 
         # Догенерируем текст, чтобы он не заканчивался
@@ -209,21 +195,27 @@ class PracticeScreen(BaseScreen):
         self.query_one("#mode-label", Label).update(text)
 
     def _update_metrics(self) -> None:
-        elapsed = self._elapsed()
-        minutes = elapsed / 60.0
-        wpm = (self.correct / 5.0) / minutes if minutes > 0 else 0.0
-        cpm = self.correct / minutes if minutes > 0 else 0.0
-        total = self.correct + self.errors
-        accuracy = self.correct / total * 100.0 if total else 100.0
+        snap = self.metrics.snapshot(time.monotonic())
 
-        self.query_one("#m-wpm", Label).update(f"WPM: {wpm:.0f}")
-        self.query_one("#m-cpm", Label).update(f"CPM: {cpm:.0f}")
-        self.query_one("#m-acc", Label).update(f"Accuracy: {accuracy:.0f}%")
-        self.query_one("#m-err", Label).update(f"Errors: {self.errors} (⌫ {self.backspaces})")
+        self.query_one("#m-wpm", Label).update(f"WPM: {snap.wpm:.0f}")
+        self.query_one("#m-cpm", Label).update(f"CPM: {snap.cpm:.0f}")
+        self.query_one("#m-acc", Label).update(f"Accuracy: {snap.accuracy:.0f}%")
+        self.query_one("#m-err", Label).update(
+            f"Errors: {snap.errors} (⌫ {snap.backspaces})"
+        )
 
         mode, duration = MODES[self.mode_index]
-        seconds = max(0.0, duration - elapsed) if mode == "quick" else elapsed
-        self.query_one("#m-time", Label).update(f"{int(seconds // 60)}:{int(seconds % 60):02d}")
+        seconds = max(0.0, duration - snap.duration) if mode == "quick" else snap.duration
+        self.query_one("#m-time", Label).update(format_duration(seconds))
+
+        dynamics = (
+            f"avg keystroke: {snap.mean_interval * 1000:.0f} ms"
+            if snap.mean_interval else "avg keystroke: —"
+        )
+        slowest = self.metrics.slowest_key()
+        if slowest is not None:
+            dynamics += f" · slowest: {slowest[0]} ({slowest[1] * 1000:.0f} ms)"
+        self.query_one("#dynamics", Label).update(dynamics)
 
     # ---------- Таймер и завершение ----------
 
@@ -232,31 +224,28 @@ class PracticeScreen(BaseScreen):
             return
         self._update_metrics()
         mode, duration = MODES[self.mode_index]
-        if mode == "quick" and self.start_time is not None:
-            if self._elapsed() >= duration:
+        if mode == "quick" and self.metrics.started_at is not None:
+            if self.metrics.elapsed(time.monotonic()) >= duration:
                 self._finish("Time is up")
 
     def _check_target_goal(self) -> None:
         mode, _ = MODES[self.mode_index]
         if mode != "target":
             return
-        total = self.correct + self.errors
-        if total >= TARGET_MIN_CHARS and self.correct / total * 100.0 >= TARGET_ACCURACY:
-            # TODO: разблокировать следующую клавишу (адаптивный алгоритм, недели 5–6)
+        total = self.metrics.correct + self.metrics.errors
+        if total >= TARGET_MIN_CHARS and self.metrics.snapshot(time.monotonic()).accuracy >= TARGET_ACCURACY:
+            # TODO: разблокировать следующую клавишу (core/adaptive.py, недели 5–6)
             self._finish("Target reached")
 
     def _finish(self, reason: str) -> None:
         self.finished = True
-        elapsed = max(self._elapsed(), 1e-6)
-        wpm = (self.correct / 5.0) / (elapsed / 60.0)
-        total = self.correct + self.errors
-        accuracy = self.correct / total * 100.0 if total else 100.0
+        snap = self.metrics.snapshot(time.monotonic())
         self._update_mode_label()
         self.query_one("#practice-hint", Label).update(
             "ctrl+r — new session · esc — back to menu"
         )
         self.app.notify(
-            f"WPM {wpm:.0f} · accuracy {accuracy:.1f}% · errors {self.errors}",
+            f"WPM {snap.wpm:.0f} · accuracy {snap.accuracy:.1f}% · errors {snap.errors}",
             title=reason,
         )
 

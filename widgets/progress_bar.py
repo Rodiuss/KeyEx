@@ -31,7 +31,11 @@ class ProgressBar(Static):
 
     def render(self) -> str:
         p = max(0.0, min(100.0, self.percentage))
-        length = self.bar_width if self.bar_width is not None else self.size.width
+        if self.bar_width is not None:
+            length = self.bar_width
+        else:
+            # геометрия может быть ещё не рассчитана — берём разумный запас
+            length = self.size.width or 30
         length = max(1, length)
         filled = int(length * p / 100)
         empty = length - filled

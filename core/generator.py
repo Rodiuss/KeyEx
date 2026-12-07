@@ -1,4 +1,4 @@
-"""Генератор фонетических псевдослов на цепях Маркова (ТЗ, недели 3–4).
+"""Генератор фонетических псевдослов на цепях Маркова.
 
 Модель: символьная цепь Маркова с backoff-порядками 1..order, обучаемая на
 встроенном корпусе частых слов языка. Генерация ограничена набором открытых
@@ -164,7 +164,7 @@ class PseudowordGenerator:
                 continue
             candidates = {ch: n for ch, n in counts.items() if ch in allowed}
             if candidates:
-                return self._pick(candidates, weights)
+                return self._pick(candidates, weights) # type: ignore
         return self._pick({ch: self._unigram.get(ch, 1) for ch in allowed}, weights)
 
     # --- Генерация ---

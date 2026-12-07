@@ -1,12 +1,32 @@
 """PyKeybr-TUI — адаптивный клавиатурный тренажёр в текстовом интерфейсе."""
 
+import atexit
+
 from textual.app import App
 
+from core.storage import Storage
 from screens import MainMenuScreen
+
+DEFAULT_SETTINGS = {
+    "language": "en",          # en | ru
+    "show_keyboard": True,     # видимость клавиатуры на тренировке
+    "theme": "dark",           # dark | light | contrast
+    "session_minutes": 2,      # длительность «Быстрой тренировки»
+    "target_accuracy": 90,     # цель по точности для «Целевой тренировки», %
+    "unlock_threshold": 90,    # порог разблокировки новой клавиши, %
+    "min_chars": 120,          # минимум символов перед проверкой цели
+}
+
+_NUMERIC_LIMITS = {
+    "session_minutes": (1, 10),
+    "target_accuracy": (50, 100),
+    "unlock_threshold": (50, 100),
+    "min_chars": (20, 1000),
+}
 
 
 class PyKeybrApp(App):
-    """Корневое приложение: глобальные стили, темы, настройки."""
+    """Корневое приложение: глобальные стили, темы, настройки, хранилище."""
 
     CSS = """
     /* ---------- Базовая (тёмная) тема ---------- */
@@ -78,17 +98,37 @@ class PyKeybrApp(App):
     Screen.theme-contrast Footer { background: #000000; color: #ffff00; }
     """
 
-    def __init__(self) -> None:
+    def __init__(self, storage: Storage | None = None) -> None:
         super().__init__()
-        # Настройки в памяти; сохранение в sqlite3 — неделя 7 по ТЗ
-        self.settings = {
-            "language": "en",        # en | ru
-            "show_keyboard": True,   # видимость клавиатуры на тренировке
-            "theme": "dark",         # dark | light | contrast
-        }
+        self.storage = storage if storage is not None else Storage()
+        self.settings = dict(DEFAULT_SETTINGS)
+        self._merge_saved_settings(self.storage.load_settings())
+        atexit.register(self.storage.close)
+
+    def _merge_saved_settings(self, saved: dict) -> None:
+        """Принимаем только известные ключи с корректным типом и диапазоном."""
+        for key, default in DEFAULT_SETTINGS.items():
+            if key not in saved:
+                continue
+            value = saved[key]
+            if type(value) is not type(default):
+                continue
+            if key in _NUMERIC_LIMITS:
+                low, high = _NUMERIC_LIMITS[key]
+                value = max(low, min(high, value))
+            self.settings[key] = value
+
+    def save_settings(self) -> None:
+        self.storage.save_settings(self.settings)
 
     def on_mount(self) -> None:
         self.push_screen(MainMenuScreen())
+        if self.storage.error:
+            self.notify(
+                "Progress will not be saved: storage unavailable",
+                title="Storage warning",
+                severity="warning",
+            )
 
     def apply_theme(self) -> None:
         """Переприменить тему ко всем экранам в стеке."""

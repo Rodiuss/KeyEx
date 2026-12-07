@@ -1,149 +1,133 @@
-"""Unit-тесты адаптивного алгоритма (ТЗ, недели 5–6 и 8)."""
+"""Unit-тесты адаптивного алгоритма: веса уверенности и разблокировка (ТЗ, недели 5–6, 8)."""
 
 import pytest
 
 from core.adaptive import (
-    GROWTH,
-    PENALTY,
-    SLOW_FACTOR,
-    AdaptiveTrainer,
+    AdaptiveEngine,
+    INITIAL_WEIGHT,
+    KeyProgress,
+    MIN_ATTEMPTS,
+    NEW_KEY_WEIGHT,
+    UNLOCK_THRESHOLD,
+    WEIGHT_GAIN,
+    WEIGHT_PENALTY,
 )
-from core.generator import FREQUENCY_ORDER, INITIAL_KEYS
+from core.generator import ALPHABETS, FREQUENCY_ORDER, INITIAL_KEYS, PseudowordGenerator
 
 
-def test_initial_keys_unlocked():
-    trainer = AdaptiveTrainer("ru")
-    assert set(trainer.unlocked) == set(INITIAL_KEYS["ru"])
-    assert all(p.weight == 0.0 for p in trainer.progress.values())
+def _master_all(engine: AdaptiveEngine) -> None:
+    """Довести все открытые клавиши до порога (уверенность + минимум нажатий)."""
+    for key in list(engine.keys):
+        for _ in range(MIN_ATTEMPTS + 30):
+            engine.record(key, True)
 
 
-def test_correct_increases_weight():
-    trainer = AdaptiveTrainer("en")
-    key = trainer.unlocked[0]
-    trainer.observe(key, True)
-    assert trainer.progress[key].weight == pytest.approx(GROWTH)
-    assert trainer.progress[key].hits == 1
-
-
-def test_error_drops_weight_sharply():
-    trainer = AdaptiveTrainer("en")
-    key = trainer.unlocked[0]
-    trainer.progress[key].weight = 0.5
-    trainer.observe(key, False)
-    assert trainer.progress[key].weight == pytest.approx(0.5 - PENALTY)
-    assert trainer.progress[key].misses == 1
-    assert PENALTY > GROWTH
-
-
-def test_weight_clamped_to_unit_range():
-    trainer = AdaptiveTrainer("en")
-    key = trainer.unlocked[0]
-    trainer.progress[key].weight = 0.99
-    trainer.observe(key, True)
-    assert trainer.progress[key].weight == 1.0
-    trainer.progress[key].weight = 0.05
-    trainer.observe(key, False)
-    assert trainer.progress[key].weight == 0.0
-
-
-def test_slow_press_grows_less():
-    fast = AdaptiveTrainer("en")
-    slow = AdaptiveTrainer("en")
-    key = fast.unlocked[0]
-    fast.observe(key, True, interval=0.2)
-    slow.observe(key, True, interval=3.0)
-    assert slow.progress[key].weight == pytest.approx(GROWTH * SLOW_FACTOR)
-    assert fast.progress[key].weight > slow.progress[key].weight
-
-
-def test_closed_key_ignored():
-    trainer = AdaptiveTrainer("en")
-    trainer.observe(" ", True)
-    trainer.observe("q", True)
-    assert " " not in trainer.progress
-    assert "q" not in trainer.progress
-
-
-def test_no_unlock_below_threshold():
-    trainer = AdaptiveTrainer("en", unlock_threshold=0.9)
-    assert trainer.maybe_unlock() is None
-
-
-def test_unlock_next_frequency_key():
-    trainer = AdaptiveTrainer("en", unlock_threshold=0.9)
-    for key in trainer.unlocked:
-        trainer.progress[key].weight = 0.95
-    before = set(trainer.unlocked)
-    new_key = trainer.maybe_unlock()
-    expected = next(k for k in FREQUENCY_ORDER["en"] if k not in before)
-    assert new_key == expected
-    assert new_key in trainer.unlocked
-    assert trainer.progress[new_key].weight == 0.0
-    # новая клавиша не обучена → повторная разблокировка невозможна
-    assert trainer.maybe_unlock() is None
-
-
-def test_weights_cover_only_unlocked():
-    trainer = AdaptiveTrainer("ru")
-    assert set(trainer.weights()) == set(trainer.unlocked)
-
-
-def test_focus_key_is_weakest():
-    trainer = AdaptiveTrainer("en")
-    weakest = trainer.unlocked[-1]
-    for key in trainer.unlocked:
-        trainer.progress[key].weight = 0.8
-    trainer.progress[weakest].weight = 0.1
-    assert trainer.focus_key() == weakest
-
-
-def test_heatmap_statuses():
-    trainer = AdaptiveTrainer("en", unlock_threshold=0.9)
-    key = trainer.unlocked[0]
-    trainer.progress[key].weight = 0.95
-    status = trainer.heatmap_status()
-    assert status[key] == "good"
-    trainer.progress[key].weight = 0.5
-    assert trainer.heatmap_status()[key] == "ok"
-    trainer.progress[key].weight = 0.1
-    assert trainer.heatmap_status()[key] == "weak"
-    assert status["q"] == "default"
-
-
-def test_progress_percent_and_level():
-    trainer = AdaptiveTrainer("en")
-    assert trainer.level() == len(INITIAL_KEYS["en"])
-    assert trainer.total_keys() == 26
-    assert trainer.progress_percent() == pytest.approx(len(INITIAL_KEYS["en"]) / 26 * 100)
-
-
-def test_export_load_roundtrip():
-    trainer = AdaptiveTrainer("ru", unlock_threshold=0.8)
-    key = trainer.unlocked[0]
-    trainer.observe(key, True)
-    trainer.observe(key, False)
-    rows = trainer.export_rows()
-
-    restored = AdaptiveTrainer("ru", unlock_threshold=0.8)
-    restored.load_rows(rows)
-    assert restored.progress[key].weight == pytest.approx(trainer.progress[key].weight)
-    assert restored.progress[key].hits == trainer.progress[key].hits
-    assert restored.progress[key].misses == trainer.progress[key].misses
-    assert set(restored.unlocked) == set(trainer.unlocked)
-
-
-def test_load_rows_ignores_foreign_keys():
-    trainer = AdaptiveTrainer("en")
-    trainer.load_rows([{"key": "щ", "weight": 1.0, "hits": 5, "misses": 0}])
-    assert "щ" not in trainer.progress
-
-
-def test_unlocked_sorted_by_frequency():
-    trainer = AdaptiveTrainer("en")
-    order = FREQUENCY_ORDER["en"]
-    assert trainer.unlocked == sorted(trainer.unlocked, key=order.index)
+def test_initial_state():
+    engine = AdaptiveEngine("en")
+    assert engine.unlocked == list(INITIAL_KEYS["en"])
+    assert set(engine.weights) == set(INITIAL_KEYS["en"])
+    assert all(w == INITIAL_WEIGHT for w in engine.weights.values())
 
 
 def test_unknown_language_raises():
     with pytest.raises(ValueError):
-        AdaptiveTrainer("de")
+        AdaptiveEngine("de")
+
+
+def test_correct_slowly_increases_weight():
+    engine = AdaptiveEngine("en")
+    key = engine.unlocked[0]
+    before = engine.weights[key]
+    engine.record(key, True)
+    assert engine.weights[key] == pytest.approx(before + WEIGHT_GAIN)
+
+
+def test_error_sharply_decreases_weight():
+    engine = AdaptiveEngine("en")
+    key = engine.unlocked[0]
+    before = engine.weights[key]
+    engine.record(key, False)
+    assert engine.weights[key] == pytest.approx(before - WEIGHT_PENALTY)
+    assert WEIGHT_PENALTY > WEIGHT_GAIN
+
+
+def test_weights_clamped_to_0_1():
+    engine = AdaptiveEngine("en")
+    key = engine.unlocked[0]
+    for _ in range(200):
+        engine.record(key, False)
+    assert engine.weights[key] == 0.0
+    for _ in range(200):
+        engine.record(key, True)
+    assert engine.weights[key] == 1.0
+
+
+def test_locked_key_ignored():
+    engine = AdaptiveEngine("en")
+    engine.record("z", True)
+    assert "z" not in engine.weights
+
+
+def test_no_unlock_before_threshold():
+    engine = AdaptiveEngine("en")
+    for _ in range(5):
+        engine.record(engine.unlocked[0], True)
+    assert engine.try_unlock() is None
+    assert engine.unlocked == list(INITIAL_KEYS["en"])
+
+
+def test_unlock_requires_min_attempts():
+    engine = AdaptiveEngine("en")
+    for kp in engine.keys.values():
+        kp.weight = 1.0  # уверенность высокая, но нажатий ещё не было
+    assert engine.try_unlock() is None
+
+
+def test_unlock_next_frequency_key():
+    engine = AdaptiveEngine("en")
+    _master_all(engine)
+    expected_next = next(ch for ch in FREQUENCY_ORDER["en"] if ch not in engine.keys)
+    new_key = engine.try_unlock()
+    assert new_key == expected_next
+    assert new_key in engine.unlocked
+    assert engine.weights[new_key] == NEW_KEY_WEIGHT
+    # новая клавиша ниже порога — вторая разблокировка сразу невозможна
+    assert engine.try_unlock() is None
+
+
+def test_unlock_ru_uses_frequency_order():
+    engine = AdaptiveEngine("ru")
+    _master_all(engine)
+    expected_next = next(ch for ch in FREQUENCY_ORDER["ru"] if ch not in engine.keys)
+    assert engine.try_unlock() == expected_next
+
+
+def test_full_alphabet_no_more_unlocks():
+    engine = AdaptiveEngine("en")
+    for ch in ALPHABETS["en"]:
+        engine.keys[ch] = KeyProgress(weight=1.0, attempts=MIN_ATTEMPTS)
+    engine.unlocked = list(ALPHABETS["en"])
+    assert engine.next_key() is None
+    assert engine.try_unlock() is None
+
+
+def test_weakest_key_and_status():
+    engine = AdaptiveEngine("en")
+    key = engine.unlocked[0]
+    for _ in range(5):
+        engine.record(key, False)
+    assert engine.weakest_key() == key
+    assert engine.status(key) == "weak"
+    assert engine.status("z") == "default"
+
+
+def test_engine_weights_bias_generator():
+    engine = AdaptiveEngine("en")
+    for _ in range(10):
+        engine.record("e", False)
+    keys = "".join(engine.unlocked)
+    uniform = PseudowordGenerator("en", seed=13).generate(keys, count=300)
+    biased = PseudowordGenerator("en", seed=13).generate(
+        keys, weights=engine.weights, count=300
+    )
+    assert "".join(biased).count("e") > "".join(uniform).count("e")

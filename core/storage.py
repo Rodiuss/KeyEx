@@ -1,11 +1,8 @@
-"""Локальное хранение прогресса и настроек в sqlite3 (ТЗ, неделя 7).
+"""Локальное хранение настроек, прогресса и истории сессий в sqlite3 (ТЗ, неделя 7).
 
-Агрегаты WPM/точности считаются из символов и времени, а не усреднением
-готовых значений: общий WPM = все верные символы / 5 / все минуты.
-Так короткая сессия не может перекосить статистику дня.
-
-Если БД недоступна, объект переходит в деградированный режим: чтение
-возвращает значения по умолчанию, запись игнорируется, ошибка в `error`.
+Модуль не зависит от UI. Файл БД по умолчанию создаётся в корне проекта
+(переносимый режим — базу видно рядом с main.py). Путь переопределяется
+переменной окружения PYKEYBR_DB или аргументом конструктора Storage(path).
 """
 
 from __future__ import annotations
@@ -13,285 +10,159 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-import sys
-import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-SCHEMA = """
+DB_FILENAME = "pykeybr.sqlite3"
+
+# корень проекта: .../project/core/storage.py -> .../project
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+_SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS sessions (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    created_at TEXT NOT NULL,
-    language   TEXT NOT NULL,
-    mode       TEXT NOT NULL,
-    duration   REAL NOT NULL,
-    wpm        REAL NOT NULL,
-    cpm        REAL NOT NULL,
-    accuracy   REAL NOT NULL,
-    correct    INTEGER NOT NULL,
-    errors     INTEGER NOT NULL,
-    backspaces INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS key_stats (
     language TEXT NOT NULL,
     key      TEXT NOT NULL,
     weight   REAL NOT NULL,
-    hits     INTEGER NOT NULL,
-    misses   INTEGER NOT NULL,
-    unlocked INTEGER NOT NULL DEFAULT 1,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    hits     INTEGER NOT NULL DEFAULT 0,
+    misses   INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (language, key)
 );
 
-CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created_at);
-"""
+CREATE TABLE IF NOT EXISTS sessions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    language    TEXT NOT NULL,
+    mode        TEXT NOT NULL,
+    finished_at TEXT NOT NULL,
+    duration    REAL NOT NULL,
+    correct     INTEGER NOT NULL,
+    net_correct INTEGER NOT NULL,
+    errors      INTEGER NOT NULL,
+    backspaces  INTEGER NOT NULL,
+    wpm         REAL NOT NULL,
+    cpm         REAL NOT NULL,
+    accuracy    REAL NOT NULL
+);
 
-# Общий WPM за период: (все верные символы / 5) / (все секунды / 60)
-_SQL_WPM = (
-    "COALESCE((SUM(correct) / 5.0) / (NULLIF(SUM(duration), 0) / 60.0), 0)"
-)
-# Общая точность за период: все верные / все нажатия
-_SQL_ACC = (
-    "COALESCE(SUM(correct) * 100.0 / NULLIF(SUM(correct + errors), 0), 0)"
-)
+CREATE INDEX IF NOT EXISTS idx_sessions_lang ON sessions(language, id);
+"""
 
 
 def default_db_path() -> Path:
-    """Каталог данных под каждую ОС; переопределяется переменной PYKEYBR_HOME."""
-    override = os.environ.get("PYKEYBR_HOME")
+    """Путь к файлу БД: корень проекта (или PYKEYBR_DB, если задана)."""
+    override = os.environ.get("PYKEYBR_DB")
     if override:
-        base = Path(override)
-    elif sys.platform == "win32":
-        base = Path(os.environ.get("APPDATA", str(Path.home()))) / "PyKeybr"
-    elif sys.platform == "darwin":
-        base = Path.home() / "Library" / "Application Support" / "PyKeybr"
-    else:
-        base = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))) / "pykeybr"
-    return base / "progress.db"
+        return Path(override).expanduser()
+    return PROJECT_ROOT / DB_FILENAME
 
 
 class Storage:
-    """Тонкая обёртка над sqlite3 с безопасной деградацией."""
+    """Тонкая обёртка над sqlite3: настройки, прогресс клавиш, история сессий."""
 
     def __init__(self, path: str | Path | None = None) -> None:
-        self.path = Path(path) if path is not None else default_db_path()
-        self.error: str | None = None
-        self._conn: sqlite3.Connection
-        self._lock = threading.RLock()
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(self.path), check_same_thread=False)
-            conn.row_factory = sqlite3.Row
-            with conn:
-                conn.executescript(SCHEMA)
-            self._conn = conn
-        except (OSError, sqlite3.Error) as exc:
-            self.error = str(exc)
-
-    @property
-    def enabled(self) -> bool:
-        return self._conn is not None
+        self.path = Path(path).expanduser() if path is not None else default_db_path()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.path))
+        self._conn.row_factory = sqlite3.Row
+        self._conn.executescript(_SCHEMA)
+        self._conn.commit()
 
     def close(self) -> None:
-        with self._lock:
-            if self._conn is not None:
-                try:
-                    self._conn.close()
-                except sqlite3.Error:
-                    pass
-
-    def __enter__(self) -> "Storage":
-        return self
-
-    def __exit__(self, *exc_info) -> None:
-        self.close()
+        self._conn.close()
 
     # --- Настройки ---
 
-    def load_settings(self) -> dict[str, Any]:
-        if not self.enabled:
-            return {}
-        with self._lock:
-            try:
-                rows = self._conn.execute("SELECT key, value FROM settings").fetchall()
-            except sqlite3.Error:
-                return {}
-        result: dict[str, Any] = {}
+    def load_settings(self, defaults: Mapping[str, Any]) -> dict[str, Any]:
+        """Значения из БД поверх defaults; неизвестные/битые ключи игнорируются."""
+        result = dict(defaults)
+        rows = self._conn.execute("SELECT key, value FROM settings").fetchall()
         for row in rows:
+            if row["key"] not in result:
+                continue
             try:
                 result[row["key"]] = json.loads(row["value"])
-            except (ValueError, TypeError):
+            except (json.JSONDecodeError, TypeError):
                 continue
         return result
 
-    def save_settings(self, settings: Mapping[str, Any]) -> None:
-        if not self.enabled:
-            return
-        payload = [(key, json.dumps(value)) for key, value in settings.items()]
-        with self._lock:
-            try:
-                with self._conn:
-                    self._conn.executemany(
-                        "INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)",
-                        payload,
-                    )
-            except sqlite3.Error:
-                pass
+    def save_setting(self, key: str, value: Any) -> None:
+        self._conn.execute(
+            "INSERT INTO settings(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, json.dumps(value, ensure_ascii=False)),
+        )
+        self._conn.commit()
 
-    # --- Сессии ---
+    # --- Прогресс клавиш ---
 
-    def save_session(
+    def load_key_rows(self, language: str) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT key, weight, attempts, hits, misses FROM key_stats WHERE language = ?",
+            (language,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def save_key_rows(self, language: str, rows: Iterable[Mapping]) -> None:
+        rows = list(rows)
+        with self._conn:
+            self._conn.execute("DELETE FROM key_stats WHERE language = ?", (language,))
+            self._conn.executemany(
+                "INSERT INTO key_stats(language, key, weight, attempts, hits, misses) "
+                "VALUES(?, ?, ?, ?, ?, ?)",
+                [
+                    (language, r["key"], float(r["weight"]), int(r["attempts"]),
+                     int(r["hits"]), int(r["misses"]))
+                    for r in rows
+                ],
+            )
+
+    # --- История сессий ---
+
+    def add_session(
         self,
         *,
         language: str,
         mode: str,
         duration: float,
+        correct: int,
+        net_correct: int,
+        errors: int,
+        backspaces: int,
         wpm: float,
         cpm: float,
         accuracy: float,
-        correct: int,
-        errors: int,
-        backspaces: int,
-    ) -> int | None:
-        if not self.enabled:
-            return None
-        # локальное время — группировка «по дням» должна совпадать с днями пользователя
-        created = datetime.now().isoformat(timespec="seconds")
-        with self._lock:
-            try:
-                with self._conn:
-                    cursor = self._conn.execute(
-                        "INSERT INTO sessions(created_at, language, mode, duration, wpm,"
-                        " cpm, accuracy, correct, errors, backspaces)"
-                        " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (
-                            created, language, mode, float(duration), float(wpm),
-                            float(cpm), float(accuracy), int(correct), int(errors),
-                            int(backspaces),
-                        ),
-                    )
-                return cursor.lastrowid
-            except sqlite3.Error:
-                return None
-
-    def recent_sessions(self, limit: int = 10) -> list[dict]:
-        if not self.enabled:
-            return []
-        with self._lock:
-            try:
-                rows = self._conn.execute(
-                    "SELECT * FROM sessions ORDER BY id DESC LIMIT ?", (int(limit),)
-                ).fetchall()
-            except sqlite3.Error:
-                return []
-        return [dict(row) for row in rows]
-
-    def session_series(self, limit: int = 14) -> list[dict]:
-        """Последние сессии от старых к новым — ряд для графика «по сессиям»."""
-        if not self.enabled:
-            return []
-        with self._lock:
-            try:
-                rows = self._conn.execute(
-                    "SELECT id, created_at, wpm, accuracy, duration, correct, errors"
-                    " FROM sessions ORDER BY id DESC LIMIT ?",
-                    (int(limit),),
-                ).fetchall()
-            except sqlite3.Error:
-                return []
-        return [dict(row) for row in reversed(rows)]
-
-    def daily_stats(self, days: int = 14) -> list[dict]:
-        """Агрегаты по дням, от старых к новым; WPM/точность взвешены по объёму."""
-        if not self.enabled:
-            return []
-        with self._lock:
-            try:
-                rows = self._conn.execute(
-                    "SELECT date(created_at) AS day, COUNT(*) AS sessions,"
-                    " SUM(correct) AS correct, SUM(errors) AS errors,"
-                    " SUM(duration) AS duration, MAX(wpm) AS best_wpm,"
-                    f" {_SQL_WPM} AS wpm, {_SQL_ACC} AS accuracy"
-                    " FROM sessions GROUP BY day ORDER BY day DESC LIMIT ?",
-                    (int(days),),
-                ).fetchall()
-            except sqlite3.Error:
-                return []
-        return [dict(row) for row in reversed(rows)]
-
-    def totals(self) -> dict:
-        empty = {
-            "sessions": 0, "best_wpm": 0.0, "avg_wpm": 0.0,
-            "avg_accuracy": 0.0, "total_time": 0.0,
-        }
-        if not self.enabled:
-            return empty
-        with self._lock:
-            try:
-                row = self._conn.execute(
-                    "SELECT COUNT(*) AS sessions, COALESCE(MAX(wpm), 0) AS best_wpm,"
-                    " COALESCE(SUM(duration), 0) AS total_time,"
-                    f" {_SQL_WPM} AS avg_wpm, {_SQL_ACC} AS avg_accuracy"
-                    " FROM sessions"
-                ).fetchone()
-            except sqlite3.Error:
-                return empty
-        return dict(row) if row is not None else empty
-
-    # --- Прогресс по клавишам ---
-
-    def save_key_progress(self, language: str, rows: Iterable[Mapping]) -> None:
-        if not self.enabled:
-            return
-        payload = [
-            (
-                language, str(row["key"]), float(row["weight"]),
-                int(row["hits"]), int(row["misses"]), int(row.get("unlocked", 1)),
+    ) -> None:
+        finished_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO sessions(language, mode, finished_at, duration, correct, "
+                "net_correct, errors, backspaces, wpm, cpm, accuracy) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (language, mode, finished_at, duration, correct, net_correct,
+                 errors, backspaces, wpm, cpm, accuracy),
             )
-            for row in rows
-        ]
-        if not payload:
-            return
-        with self._lock:
-            try:
-                with self._conn:
-                    self._conn.executemany(
-                        "INSERT OR REPLACE INTO key_stats"
-                        "(language, key, weight, hits, misses, unlocked)"
-                        " VALUES(?,?,?,?,?,?)",
-                        payload,
-                    )
-            except sqlite3.Error:
-                pass
 
-    def load_key_progress(self, language: str) -> list[dict]:
-        if not self.enabled:
-            return []
-        with self._lock:
-            try:
-                rows = self._conn.execute(
-                    "SELECT key, weight, hits, misses, unlocked FROM key_stats"
-                    " WHERE language = ? AND unlocked = 1",
-                    (language,),
-                ).fetchall()
-            except sqlite3.Error:
-                return []
+    def recent_sessions(self, language: str, limit: int = 10) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT * FROM sessions WHERE language = ? ORDER BY id DESC LIMIT ?",
+            (language, limit),
+        ).fetchall()
         return [dict(row) for row in rows]
 
-    def reset_progress(self) -> None:
-        """Стереть сессии и прогресс клавиш; настройки сохраняются."""
-        if not self.enabled:
-            return
-        with self._lock:
-            try:
-                with self._conn:
-                    self._conn.execute("DELETE FROM sessions")
-                    self._conn.execute("DELETE FROM key_stats")
-            except sqlite3.Error:
-                pass
+    def session_count(self, language: str) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM sessions WHERE language = ?", (language,)
+        ).fetchone()
+        return int(row["n"])
+
+    def best_wpm(self, language: str) -> float:
+        row = self._conn.execute(
+            "SELECT MAX(wpm) AS m FROM sessions WHERE language = ?", (language,)
+        ).fetchone()
+        return float(row["m"]) if row["m"] is not None else 0.0

@@ -1,157 +1,173 @@
-"""Интеграционные тесты sqlite3-хранилища (ТЗ, недели 7–8)."""
+"""Unit-тесты слоя хранения sqlite3 и сериализации прогресса (ТЗ, недели 7–8)."""
 
 import pytest
 
-from core.adaptive import AdaptiveTrainer
-from core.metrics import accuracy as accuracy_of
-from core.metrics import cpm as cpm_of
-from core.metrics import wpm as wpm_of
+from core.adaptive import AdaptiveEngine, INITIAL_WEIGHT, MIN_ATTEMPTS
+from core.generator import FREQUENCY_ORDER, INITIAL_KEYS
 from core.storage import Storage
 
 
-@pytest.fixture
-def storage(tmp_path):
-    store = Storage(tmp_path / "progress.db")
-    yield store
-    store.close()
+@pytest.fixture()
+def store(tmp_path):
+    s = Storage(tmp_path / "test.sqlite3")
+    yield s
+    s.close()
 
 
-def _session(**overrides):
-    """Согласованная сессия: wpm/cpm/accuracy выводятся из символов и времени."""
-    payload = dict(
-        language="en", mode="quick", duration=60.0,
-        correct=216, errors=9, backspaces=4,
-    )
-    payload.update(overrides)
-    payload["wpm"] = wpm_of(payload["correct"], payload["duration"])
-    payload["cpm"] = cpm_of(payload["correct"], payload["duration"])
-    payload["accuracy"] = accuracy_of(payload["correct"], payload["errors"])
-    return payload
+# --- настройки ---
+
+def test_settings_defaults_when_empty(store):
+    defaults = {"language": "en", "show_keyboard": True, "theme": "dark"}
+    assert store.load_settings(defaults) == defaults
 
 
-def test_enabled(storage):
-    assert storage.enabled
-    assert storage.error is None
-
-
-def test_settings_roundtrip_preserves_types(storage):
-    settings = {"language": "ru", "show_keyboard": False, "target_accuracy": 95}
-    storage.save_settings(settings)
-    loaded = storage.load_settings()
-    assert loaded == settings
+def test_settings_roundtrip(store):
+    defaults = {"language": "en", "show_keyboard": True, "theme": "dark"}
+    store.save_setting("language", "ru")
+    store.save_setting("show_keyboard", False)
+    loaded = store.load_settings(defaults)
+    assert loaded["language"] == "ru"
     assert loaded["show_keyboard"] is False
-    assert isinstance(loaded["target_accuracy"], int)
+    assert loaded["theme"] == "dark"  # не тронут — остался default
 
 
-def test_settings_upsert(storage):
-    storage.save_settings({"theme": "dark"})
-    storage.save_settings({"theme": "light"})
-    assert storage.load_settings()["theme"] == "light"
+def test_settings_ignore_unknown_key(store):
+    store.save_setting("session_minutes", 3)  # нет в defaults
+    loaded = store.load_settings({"language": "en"})
+    assert "session_minutes" not in loaded
 
 
-def test_empty_storage_defaults(storage):
-    assert storage.load_settings() == {}
-    assert storage.recent_sessions() == []
-    assert storage.session_series() == []
-    assert storage.daily_stats() == []
-    assert storage.load_key_progress("en") == []
-    totals = storage.totals()
-    assert totals["sessions"] == 0
-    assert totals["avg_wpm"] == 0.0
+def test_settings_upsert(store):
+    store.save_setting("theme", "light")
+    store.save_setting("theme", "contrast")
+    assert store.load_settings({"theme": "dark"})["theme"] == "contrast"
 
 
-def test_totals_weighted_by_volume(storage):
-    storage.save_session(**_session())                              # 216/9 за 60 с
-    storage.save_session(**_session(correct=180, errors=20))        # 180/20 за 60 с
-    totals = storage.totals()
-    assert totals["sessions"] == 2
-    assert totals["total_time"] == pytest.approx(120.0)
-    # общий WPM = 396 символов / 5 / 2 минуты
-    assert totals["avg_wpm"] == pytest.approx(39.6)
-    # общая точность = 396 / 425
-    assert totals["avg_accuracy"] == pytest.approx(396 / 425 * 100)
-    assert totals["best_wpm"] == pytest.approx(43.2)
+# --- прогресс клавиш ---
+
+def test_key_rows_roundtrip(store):
+    engine = AdaptiveEngine("en")
+    for _ in range(10):
+        engine.record("e", True)
+    engine.record("n", False)
+    store.save_key_rows("en", engine.export_rows())
+
+    restored = AdaptiveEngine("en")
+    restored.load_rows(store.load_key_rows("en"))
+    assert restored.weights == engine.weights
+    assert restored.keys["e"].attempts == 10
+    assert restored.keys["n"].misses == 1
+    assert set(restored.unlocked) == set(engine.unlocked)
 
 
-def test_daily_wpm_not_skewed_by_short_session(storage):
-    """Короткая быстрая сессия не должна завышать WPM дня."""
-    storage.save_session(**_session(correct=216, duration=60.0))    # 43.2 WPM
-    storage.save_session(**_session(correct=540, duration=180.0))   # 36.0 WPM
-    daily = storage.daily_stats()
-    assert len(daily) == 1
-    assert daily[0]["sessions"] == 2
-    # взвешенно: 756 / 5 / 4 мин = 37.8, а не среднее арифметическое 39.6
-    assert daily[0]["wpm"] == pytest.approx(37.8)
-    assert daily[0]["wpm"] != pytest.approx((43.2 + 36.0) / 2)
+def test_load_rows_empty_keeps_initial(store):
+    engine = AdaptiveEngine("ru")
+    engine.load_rows(store.load_key_rows("ru"))  # в БД пусто
+    assert engine.unlocked == list(INITIAL_KEYS["ru"])
+    assert all(kp.weight == INITIAL_WEIGHT for kp in engine.keys.values())
 
 
-def test_daily_accuracy_weighted(storage):
-    storage.save_session(**_session(correct=99, errors=1))          # 99%
-    storage.save_session(**_session(correct=100, errors=100))       # 50%
-    daily = storage.daily_stats()
-    # 199 / 300 = 66.3%, а не (99 + 50) / 2 = 74.5%
-    assert daily[0]["accuracy"] == pytest.approx(199 / 300 * 100)
+def test_load_rows_reconstructs_unlock_order(store):
+    engine = AdaptiveEngine("en")
+    # доводим набор до разблокировки двух клавиш
+    for _ in range(2):
+        for key in list(engine.keys):
+            for _ in range(MIN_ATTEMPTS + 30):
+                engine.record(key, True)
+        engine.try_unlock()
+    store.save_key_rows("en", engine.export_rows())
+
+    restored = AdaptiveEngine("en")
+    restored.load_rows(store.load_key_rows("en"))
+    assert restored.unlocked == engine.unlocked
+    # порядок: базовые, затем по частотности
+    initial = list(INITIAL_KEYS["en"])
+    assert restored.unlocked[:len(initial)] == initial
+    rest = restored.unlocked[len(initial):]
+    freq = FREQUENCY_ORDER["en"]
+    assert rest == sorted(rest, key=freq.index)
 
 
-def test_session_series_oldest_first(storage):
-    storage.save_session(**_session(correct=100))
-    storage.save_session(**_session(correct=200))
-    series = storage.session_series(limit=14)
-    assert [row["correct"] for row in series] == [100, 200]
+def test_key_rows_isolated_per_language(store):
+    en = AdaptiveEngine("en")
+    en.record("e", True)
+    store.save_key_rows("en", en.export_rows())
+    assert store.load_key_rows("ru") == []
 
 
-def test_recent_sessions_newest_first(storage):
-    storage.save_session(**_session(correct=100))
-    storage.save_session(**_session(correct=200))
-    assert storage.recent_sessions(limit=1)[0]["correct"] == 200
+def test_save_key_rows_replaces_previous(store):
+    engine = AdaptiveEngine("en")
+    engine.record("e", True)
+    store.save_key_rows("en", engine.export_rows())
+    engine.record("n", True)
+    store.save_key_rows("en", engine.export_rows())
+    rows = store.load_key_rows("en")
+    assert len(rows) == len(engine.keys)  # не дублируется
 
 
-def test_key_progress_roundtrip(storage):
-    trainer = AdaptiveTrainer("ru")
-    key = trainer.unlocked[0]
-    trainer.observe(key, True)
-    trainer.observe(key, False)
-    storage.save_key_progress("ru", trainer.export_rows())
+# --- история сессий ---
 
-    restored = AdaptiveTrainer("ru")
-    restored.load_rows(storage.load_key_progress("ru"))
-    assert restored.progress[key].hits == 1
-    assert restored.progress[key].misses == 1
-    assert restored.progress[key].weight == pytest.approx(trainer.progress[key].weight)
+def _add(store, language="en", wpm=40.0, accuracy=95.0):
+    store.add_session(
+        language=language, mode="quick", duration=60.0,
+        correct=200, net_correct=200, errors=10, backspaces=3,
+        wpm=wpm, cpm=wpm * 5, accuracy=accuracy,
+    )
 
 
-def test_key_progress_isolated_by_language(storage):
-    storage.save_key_progress("en", AdaptiveTrainer("en").export_rows())
-    assert storage.load_key_progress("ru") == []
+def test_sessions_empty(store):
+    assert store.recent_sessions("en") == []
+    assert store.session_count("en") == 0
+    assert store.best_wpm("en") == 0.0
 
 
-def test_reset_progress_keeps_settings(storage):
-    storage.save_settings({"theme": "light"})
-    storage.save_session(**_session())
-    storage.save_key_progress("en", AdaptiveTrainer("en").export_rows())
-    storage.reset_progress()
-    assert storage.recent_sessions() == []
-    assert storage.load_key_progress("en") == []
-    assert storage.load_settings()["theme"] == "light"
+def test_sessions_add_and_recent(store):
+    _add(store, wpm=30.0)
+    _add(store, wpm=50.0)
+    _add(store, wpm=40.0)
+    recent = store.recent_sessions("en", limit=2)
+    assert len(recent) == 2
+    assert recent[0]["wpm"] == 40.0  # последняя добавленная — первая в выдаче
+    assert recent[1]["wpm"] == 50.0
+    assert store.session_count("en") == 3
+    assert store.best_wpm("en") == 50.0
 
 
-def test_persistence_across_connections(tmp_path):
-    path = tmp_path / "progress.db"
-    with Storage(path) as first:
-        first.save_settings({"language": "ru"})
-        first.save_session(**_session())
-    with Storage(path) as second:
-        assert second.load_settings()["language"] == "ru"
-        assert second.totals()["sessions"] == 1
+def test_sessions_isolated_per_language(store):
+    _add(store, language="en", wpm=30.0)
+    _add(store, language="ru", wpm=99.0)
+    assert store.session_count("en") == 1
+    assert store.best_wpm("ru") == 99.0
+    assert store.best_wpm("en") == 30.0
 
 
-def test_degrades_when_path_unusable(tmp_path):
-    broken = Storage(tmp_path)          # путь указывает на каталог
-    assert not broken.enabled
-    assert broken.error is not None
-    assert broken.load_settings() == {}
-    assert broken.save_session(**_session()) is None
-    broken.save_settings({"theme": "dark"})
-    broken.save_key_progress("en", [])
-    assert broken.totals()["sessions"] == 0
-    broken.close()
+def test_session_fields_persisted(store):
+    _add(store, wpm=42.5, accuracy=91.3)
+    row = store.recent_sessions("en")[0]
+    assert row["mode"] == "quick"
+    assert row["net_correct"] == 200
+    assert row["backspaces"] == 3
+    assert row["wpm"] == pytest.approx(42.5)
+    assert row["accuracy"] == pytest.approx(91.3)
+    assert row["finished_at"]  # ISO-строка не пустая
+
+
+# --- персистентность между запусками ---
+
+def test_persistence_across_instances(tmp_path):
+    path = tmp_path / "persist.sqlite3"
+    s1 = Storage(path)
+    s1.save_setting("language", "ru")
+    engine = AdaptiveEngine("en")
+    engine.record("e", True)
+    s1.save_key_rows("en", engine.export_rows())
+    _add(s1, wpm=55.0)
+    s1.close()
+
+    s2 = Storage(path)
+    assert s2.load_settings({"language": "en"})["language"] == "ru"
+    restored = AdaptiveEngine("en")
+    restored.load_rows(s2.load_key_rows("en"))
+    assert restored.keys["e"].hits == 1
+    assert s2.best_wpm("en") == 55.0
+    s2.close()

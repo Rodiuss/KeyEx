@@ -4,29 +4,19 @@ import atexit
 
 from textual.app import App
 
+from core.adaptive import AdaptiveEngine
 from core.storage import Storage
 from screens import MainMenuScreen
 
 DEFAULT_SETTINGS = {
-    "language": "en",          # en | ru
-    "show_keyboard": True,     # видимость клавиатуры на тренировке
-    "theme": "dark",           # dark | light | contrast
-    "session_minutes": 2,      # длительность «Быстрой тренировки»
-    "target_accuracy": 90,     # цель по точности для «Целевой тренировки», %
-    "unlock_threshold": 90,    # порог разблокировки новой клавиши, %
-    "min_chars": 120,          # минимум символов перед проверкой цели
-}
-
-_NUMERIC_LIMITS = {
-    "session_minutes": (1, 10),
-    "target_accuracy": (50, 100),
-    "unlock_threshold": (50, 100),
-    "min_chars": (20, 1000),
+    "language": "en",        # en | ru
+    "show_keyboard": True,   # видимость клавиатуры на тренировке
+    "theme": "dark",         # dark | light | contrast
 }
 
 
 class PyKeybrApp(App):
-    """Корневое приложение: глобальные стили, темы, настройки, хранилище."""
+    """Корневое приложение: стили, темы, настройки и прогресс (с хранением в sqlite3)."""
 
     CSS = """
     /* ---------- Базовая (тёмная) тема ---------- */
@@ -98,37 +88,41 @@ class PyKeybrApp(App):
     Screen.theme-contrast Footer { background: #000000; color: #ffff00; }
     """
 
-    def __init__(self, storage: Storage | None = None) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        self.storage = storage if storage is not None else Storage()
-        self.settings = dict(DEFAULT_SETTINGS)
-        self._merge_saved_settings(self.storage.load_settings())
-        atexit.register(self.storage.close)
-
-    def _merge_saved_settings(self, saved: dict) -> None:
-        """Принимаем только известные ключи с корректным типом и диапазоном."""
-        for key, default in DEFAULT_SETTINGS.items():
-            if key not in saved:
-                continue
-            value = saved[key]
-            if type(value) is not type(default):
-                continue
-            if key in _NUMERIC_LIMITS:
-                low, high = _NUMERIC_LIMITS[key]
-                value = max(low, min(high, value))
-            self.settings[key] = value
-
-    def save_settings(self) -> None:
-        self.storage.save_settings(self.settings)
+        # Хранилище и настройки: загружаются из sqlite3 при старте (неделя 7)
+        self.storage = Storage()
+        self.settings = self.storage.load_settings(DEFAULT_SETTINGS)
+        # Прогресс обучения по языкам; лениво загружается из БД в engine_for()
+        self._engines: dict[str, AdaptiveEngine] = {}
+        atexit.register(self._persist_on_exit)
 
     def on_mount(self) -> None:
         self.push_screen(MainMenuScreen())
-        if self.storage.error:
-            self.notify(
-                "Progress will not be saved: storage unavailable",
-                title="Storage warning",
-                severity="warning",
-            )
+
+    def engine_for(self, language: str) -> AdaptiveEngine:
+        """AdaptiveEngine для языка: создаётся лениво и восстанавливается из БД."""
+        if language not in self._engines:
+            engine = AdaptiveEngine(language)
+            engine.load_rows(self.storage.load_key_rows(language))
+            self._engines[language] = engine
+        return self._engines[language]
+
+    def save_engine(self, language: str) -> None:
+        """Сохранить прогресс языка в БД (вызывается после сессии/при выходе с экрана)."""
+        engine = self._engines.get(language)
+        if engine is not None:
+            self.storage.save_key_rows(language, engine.export_rows())
+
+    def save_all(self) -> None:
+        for language in self._engines:
+            self.save_engine(language)
+
+    def _persist_on_exit(self) -> None:
+        try:
+            self.save_all()
+        except Exception:
+            pass
 
     def apply_theme(self) -> None:
         """Переприменить тему ко всем экранам в стеке."""

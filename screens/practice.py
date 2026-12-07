@@ -1,4 +1,4 @@
-"""Экран тренировки: адаптивные псевдослова, метрики, клавиатура, сохранение."""
+"""Экран тренировки: псевдослова, метрики в реальном времени, клавиатура."""
 
 import time
 
@@ -8,13 +8,17 @@ from textual.containers import Center, Container, Horizontal, Vertical
 from textual.events import Key
 from textual.widgets import Footer, Label, Static
 
-from core.adaptive import AdaptiveTrainer
-from core.generator import PseudowordGenerator
+from core.adaptive import AdaptiveEngine
+from core.generator import ALPHABETS, PseudowordGenerator
 from core.metrics import SessionMetrics, format_duration
 from screens.base import BaseScreen
 from widgets import KeyboardHeatmap
 
-MODES = ("quick", "target")   # F2 переключает; параметры берутся из настроек
+# (режим, длительность в секундах); F2 переключает по кругу
+MODES = [("quick", 60), ("quick", 120), ("quick", 180), ("target", 0)]
+
+TARGET_ACCURACY = 90.0   # цель по точности для «Целевой тренировки»
+TARGET_MIN_CHARS = 120   # минимум символов перед проверкой цели
 
 
 class PracticeScreen(BaseScreen):
@@ -87,47 +91,37 @@ class PracticeScreen(BaseScreen):
 
     def on_mount(self) -> None:
         super().on_mount()
-        settings = self.app.settings
-        self.storage = self.app.storage
-        self.language = settings["language"]
-        self.target_accuracy = float(settings["target_accuracy"])
-        self.min_chars = int(settings["min_chars"])
-        self.quick_seconds = int(settings["session_minutes"]) * 60
-        self.mode_index = 0
-
+        self.language = self.app.settings["language"]
+        # Прогресс (веса + открытые клавиши) живёт на уровне приложения
+        self.engine: AdaptiveEngine = self.app.engine_for(self.language)
+        self.unlocked = self.engine.unlocked  # общий список: разблокировка видна сразу
         self.generator = PseudowordGenerator(self.language)
-        self.trainer = AdaptiveTrainer(
-            self.language, unlock_threshold=settings["unlock_threshold"] / 100.0
-        )
-        self.trainer.load_rows(self.storage.load_key_progress(self.language))
-        self.unlocked = list(self.trainer.unlocked)
+        self.mode_index = 0
 
         keyboard = self.query_one("#practice-keyboard", KeyboardHeatmap)
         keyboard.set_layout(self.language)
-        keyboard.display = settings["show_keyboard"]
+        keyboard.display = self.app.settings["show_keyboard"]
+        keyboard.set_status(self._keyboard_status())
 
         self._reset_session()
         self.set_interval(0.5, self._tick)
 
     def on_unmount(self) -> None:
-        # обучение сохраняем даже если сессия не завершена
-        trainer = getattr(self, "trainer", None)
-        storage = getattr(self, "storage", None)
-        if trainer is not None and storage is not None:
-            storage.save_key_progress(self.language, trainer.export_rows())
+        # уходим с экрана (esc / выход) — сохраняем накопленный прогресс
+        if hasattr(self, "language"):
+            self.app.save_engine(self.language)
 
     # ---------- Сессия ----------
 
     def _generate_text(self, words: int = 60) -> str:
-        return self.generator.generate_text(
-            self.unlocked, self.trainer.weights(), words=words
-        )
+        # веса берутся из движка на каждый вызов: слабые клавиши чаще в новых словах
+        return self.generator.generate_text(self.unlocked, self.engine.weights, words=words)
 
     def _reset_session(self) -> None:
         self.metrics = SessionMetrics()
         self.text = self._generate_text()
         self.pos = 0
-        self.results: list[bool] = []
+        self.results: list[bool] = []   # правильность символов для отрисовки
         self.finished = False
         self.query_one("#practice-hint", Label).update(
             "type to start · esc back · ctrl+r restart · f2 mode"
@@ -144,9 +138,11 @@ class PracticeScreen(BaseScreen):
         if event.key == "backspace":
             event.stop()
             if self.pos > 0:
+                was_correct = self.results[-1]
                 self.pos -= 1
                 self.results.pop()
-                self.metrics.record_backspace(time.monotonic())
+                # откатываем чистый прогресс, только если стираем верный символ
+                self.metrics.record_backspace(time.monotonic(), was_correct=was_correct)
                 self._refresh_ui()
             return
 
@@ -156,36 +152,45 @@ class PracticeScreen(BaseScreen):
 
         expected = self.text[self.pos]
         is_correct = self.metrics.record(event.character, expected, time.monotonic())
+        self.engine.record(expected, is_correct)
         self.results.append(is_correct)
         self.pos += 1
 
-        interval = self.metrics.intervals[-1] if self.metrics.intervals else None
-        self.trainer.observe(expected, is_correct, interval)
-        new_key = self.trainer.maybe_unlock()
+        # Адаптация: весь набор освоен → открываем следующую клавишу
+        new_key = self.engine.try_unlock()
         if new_key is not None:
-            self.unlocked = list(self.trainer.unlocked)
-            self.text += " " + self._generate_text(20)
-            self.app.notify(
-                f"New key unlocked: {new_key.upper()}", title="Level up"
-            )
+            self._on_unlock(new_key)
 
+        # Догенерируем текст, чтобы он не заканчивался
         if len(self.text) - self.pos < 40:
             self.text += " " + self._generate_text(20)
 
         self._refresh_ui()
         self._check_target_goal()
 
+    def _on_unlock(self, new_key: str) -> None:
+        """Новая клавиша открыта: заменяем ненабранный хвост текста, чтобы она попалась сразу."""
+        prefix = self.text[:self.pos]
+        sep = " " if prefix and not prefix.endswith(" ") else ""
+        self.text = prefix + sep + self._generate_text(20)
+        self._update_mode_label()
+        self.app.notify(f"New key unlocked: {new_key}", title="Level up")
+
     # ---------- Отрисовка ----------
+
+    def _keyboard_status(self) -> dict[str, str]:
+        return {ch: self.engine.status(ch) for ch in self.engine.keys}
 
     def _refresh_ui(self) -> None:
         self._render_text()
         self._update_metrics()
         keyboard = self.query_one("#practice-keyboard", KeyboardHeatmap)
-        keyboard.set_status(self.trainer.heatmap_status())
+        keyboard.set_status(self._keyboard_status())
         expected = self.text[self.pos] if self.pos < len(self.text) else None
         keyboard.set_active_key(expected)
 
     def _render_text(self) -> None:
+        """Окно текста: набранное — серое, ошибки — красные, текущий символ — жёлтый."""
         start = max(0, self.pos - 24)
         end = min(len(self.text), self.pos + 64)
         parts: list[str] = []
@@ -208,12 +213,15 @@ class PracticeScreen(BaseScreen):
         self.query_one("#typing-text", Static).update("".join(parts))
 
     def _update_mode_label(self) -> None:
-        mode = MODES[self.mode_index]
+        mode, duration = MODES[self.mode_index]
         if mode == "quick":
-            text = f"Quick · {self.quick_seconds // 60} min"
+            text = f"Quick training · {duration // 60} min"
         else:
-            text = f"Target · {self.target_accuracy:.0f}% over {self.min_chars} chars"
-        text += f" · level {self.trainer.level()}/{self.trainer.total_keys()}"
+            text = f"Target training · {TARGET_ACCURACY:.0f}% accuracy over {TARGET_MIN_CHARS} chars"
+        text += f" · keys {len(self.unlocked)}/{len(ALPHABETS[self.language])}"
+        focus = self.engine.weakest_key()
+        if focus is not None:
+            text += f" · focus: {focus}"
         if self.finished:
             text += " · finished"
         self.query_one("#mode-label", Label).update(text)
@@ -228,10 +236,8 @@ class PracticeScreen(BaseScreen):
             f"Errors: {snap.errors} (⌫ {snap.backspaces})"
         )
 
-        seconds = (
-            max(0.0, self.quick_seconds - snap.duration)
-            if MODES[self.mode_index] == "quick" else snap.duration
-        )
+        mode, duration = MODES[self.mode_index]
+        seconds = max(0.0, duration - snap.duration) if mode == "quick" else snap.duration
         self.query_one("#m-time", Label).update(format_duration(seconds))
 
         dynamics = (
@@ -249,47 +255,45 @@ class PracticeScreen(BaseScreen):
         if not self.is_mounted or self.finished:
             return
         self._update_metrics()
-        if MODES[self.mode_index] == "quick" and self.metrics.started_at is not None:
-            if self.metrics.elapsed(time.monotonic()) >= self.quick_seconds:
+        mode, duration = MODES[self.mode_index]
+        if mode == "quick" and self.metrics.started_at is not None:
+            if self.metrics.elapsed(time.monotonic()) >= duration:
                 self._finish("Time is up")
 
     def _check_target_goal(self) -> None:
-        if MODES[self.mode_index] != "target":
+        mode, _ = MODES[self.mode_index]
+        if mode != "target":
             return
         total = self.metrics.correct + self.metrics.errors
-        if total < self.min_chars:
-            return
-        if self.metrics.snapshot(time.monotonic()).accuracy >= self.target_accuracy:
+        if total >= TARGET_MIN_CHARS and self.metrics.snapshot(time.monotonic()).accuracy >= TARGET_ACCURACY:
             self._finish("Target reached")
 
     def _finish(self, reason: str) -> None:
         self.finished = True
         snap = self.metrics.snapshot(time.monotonic())
-        self._persist_session(snap)
         self._update_mode_label()
         self.query_one("#practice-hint", Label).update(
             "ctrl+r — new session · esc — back to menu"
         )
+        # История сессий + прогресс клавиш в sqlite3 (неделя 7)
+        if snap.duration > 0 and (snap.correct + snap.errors) > 0:
+            mode, _ = MODES[self.mode_index]
+            self.app.storage.add_session(
+                language=self.language,
+                mode=mode,
+                duration=snap.duration,
+                correct=snap.correct,
+                net_correct=snap.net_correct,
+                errors=snap.errors,
+                backspaces=snap.backspaces,
+                wpm=snap.wpm,
+                cpm=snap.cpm,
+                accuracy=snap.accuracy,
+            )
+        self.app.save_engine(self.language)
         self.app.notify(
             f"WPM {snap.wpm:.0f} · accuracy {snap.accuracy:.1f}% · errors {snap.errors}",
             title=reason,
-        )
-
-    def _persist_session(self, snap) -> None:
-        self.storage.save_key_progress(self.language, self.trainer.export_rows())
-        # сессии короче 10 нажатий — мусор, они искажают графики
-        if snap.correct + snap.errors < 10:
-            return
-        self.storage.save_session(
-            language=self.language,
-            mode=MODES[self.mode_index],
-            duration=snap.duration,
-            wpm=snap.wpm,
-            cpm=snap.cpm,
-            accuracy=snap.accuracy,
-            correct=snap.correct,
-            errors=snap.errors,
-            backspaces=snap.backspaces,
         )
 
     # ---------- Действия ----------

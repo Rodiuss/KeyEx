@@ -1,6 +1,4 @@
-"""Экран настроек: язык, клавиатура, тема и требования к набору."""
-
-from dataclasses import dataclass
+"""Экран настроек: язык, видимость клавиатуры, тема (с сохранением в sqlite3)."""
 
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -11,20 +9,12 @@ from screens.base import BaseScreen
 from widgets import CustomListView, MenuItem
 
 
-@dataclass(frozen=True)
-class Option:
-    key: str
-    title: str
-    values: list
-    labels: dict
-
-
 class SettingsScreen(BaseScreen):
     CSS = """
     #settings-container { width: 100%; height: 100%; align: center middle; }
     #settings-wrapper { width: auto; height: auto; }
     #settings-list { width: 48; }
-    .settings-hint { width: 100%; text-align: center; margin-top: 1; }
+    #settings-hint { width: 100%; text-align: center; margin-top: 1; }
     """
 
     BINDINGS = [
@@ -33,21 +23,14 @@ class SettingsScreen(BaseScreen):
         Binding("q", "app.quit", "Quit"),
     ]
 
+    # (key в settings, подпись, допустимые значения, отображаемые имена)
     OPTIONS = [
-        Option("language", "Language", ["en", "ru"],
-               {"en": "English", "ru": "Русский"}),
-        Option("show_keyboard", "Keyboard", [True, False],
-               {True: "Shown", False: "Hidden"}),
-        Option("theme", "Theme", ["dark", "light", "contrast"],
-               {"dark": "Dark", "light": "Light", "contrast": "High contrast"}),
-        Option("session_minutes", "Quick session", [1, 2, 3],
-               {1: "1 min", 2: "2 min", 3: "3 min"}),
-        Option("target_accuracy", "Target accuracy", [85, 90, 95],
-               {85: "85%", 90: "90%", 95: "95%"}),
-        Option("unlock_threshold", "Unlock at", [80, 85, 90, 95],
-               {80: "80%", 85: "85%", 90: "90%", 95: "95%"}),
-        Option("min_chars", "Target length", [60, 120, 200],
-               {60: "60 chars", 120: "120 chars", 200: "200 chars"}),
+        ("language", "Language", ["en", "ru"],
+         {"en": "English", "ru": "Русский"}),
+        ("show_keyboard", "Keyboard", [True, False],
+         {True: "Shown", False: "Hidden"}),
+        ("theme", "Theme", ["dark", "light", "contrast"],
+         {"dark": "Dark", "light": "Light", "contrast": "High contrast"}),
     ]
 
     def compose(self) -> ComposeResult:
@@ -56,26 +39,18 @@ class SettingsScreen(BaseScreen):
                 with Vertical(id="settings-wrapper"):
                     yield Label("Settings", classes="title")
                     with CustomListView(id="settings-list"):
-                        for option in self.OPTIONS:
-                            current = self.app.settings[option.key]
-                            yield MenuItem(self._caption(option, current), option.key)
+                        for key, title, values, names in self.OPTIONS:
+                            current = self.app.settings[key]
+                            yield MenuItem(f"{title}: {names[current]}", key)
                     yield Label(
                         "Enter — change value · Esc — back",
-                        classes="text-muted settings-hint",
-                    )
-                    yield Label(
-                        "Requirements apply to the next session",
-                        classes="text-muted settings-hint",
+                        id="settings-hint", classes="text-muted",
                     )
         yield Footer()
 
     def on_mount(self) -> None:
         super().on_mount()
         self.query_one(CustomListView).focus()
-
-    @staticmethod
-    def _caption(option: Option, value) -> str:
-        return f"{option.title}: {option.labels.get(value, value)}"
 
     def action_select(self) -> None:
         self.query_one(CustomListView).action_select()
@@ -84,18 +59,14 @@ class SettingsScreen(BaseScreen):
         item = event.item
         if not isinstance(item, MenuItem):
             return
-        for option in self.OPTIONS:
-            if option.key != item.action_key:
+        for key, title, values, names in self.OPTIONS:
+            if key != item.action_key:
                 continue
-            current = self.app.settings[option.key]
-            try:
-                index = option.values.index(current)
-            except ValueError:
-                index = -1
-            new_value = option.values[(index + 1) % len(option.values)]
-            self.app.settings[option.key] = new_value
-            self.app.save_settings()
-            item.set_text(self._caption(option, new_value))
-            if option.key == "theme":
+            current = self.app.settings[key]
+            new_value = values[(values.index(current) + 1) % len(values)]
+            self.app.settings[key] = new_value
+            self.app.storage.save_setting(key, new_value)   # персистентность (неделя 7)
+            item.set_text(f"{title}: {names[new_value]}")
+            if key == "theme":
                 self.app.apply_theme()
-            self.app.notify(f"{option.title}: {option.labels.get(new_value, new_value)}")
+            self.app.notify(f"{title}: {names[new_value]}")

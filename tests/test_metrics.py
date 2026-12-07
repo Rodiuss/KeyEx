@@ -40,14 +40,70 @@ def test_session_counters():
     session = SessionMetrics()
     session.record("a", "a", 100.0)
     session.record("b", "a", 100.5)
-    session.record_backspace(100.8)
+    session.record_backspace(100.8, was_correct=False)
     session.record("a", "a", 101.0)
     assert (session.correct, session.errors, session.backspaces) == (2, 1, 1)
+    assert session.net_correct == 2
 
     snap = session.snapshot(160.0)
     assert snap.duration == pytest.approx(60.0)
     assert snap.accuracy == pytest.approx(200 / 3)
     assert snap.cpm == pytest.approx(2.0)
+
+
+def test_backspace_of_correct_char_rolls_back_progress():
+    session = SessionMetrics()
+    session.record("a", "a", 0.0)
+    session.record_backspace(0.2, was_correct=True)
+    session.record("a", "a", 0.4)
+    assert session.correct == 2      # оба верных нажатия учтены
+    assert session.net_correct == 1  # но позиция текста пройдена одна
+    snap = session.snapshot(60.0)
+    assert snap.cpm == pytest.approx(1.0)
+    assert snap.wpm == pytest.approx(0.2)
+    assert snap.accuracy == pytest.approx(100.0)
+
+
+def test_retype_same_position_does_not_inflate_speed():
+    session = SessionMetrics()
+    t = 0.0
+    for _ in range(20):
+        session.record("a", "a", t)
+        t += 0.1
+        session.record_backspace(t, was_correct=True)
+        t += 0.1
+    session.record("a", "a", t)
+    assert session.correct == 21
+    assert session.net_correct == 1
+    snap = session.snapshot(60.0)
+    assert snap.cpm == pytest.approx(1.0)
+
+
+def test_wrong_char_not_counted_in_progress():
+    session = SessionMetrics()
+    session.record("z", "a", 0.0)
+    session.record("a", "a", 0.5)
+    assert session.net_correct == 1
+    assert session.correct == 1
+    snap = session.snapshot(60.0)
+    assert snap.accuracy == pytest.approx(50.0)
+    assert snap.cpm == pytest.approx(1.0)
+
+
+def test_net_correct_never_negative():
+    session = SessionMetrics()
+    session.record_backspace(1.0, was_correct=True)
+    assert session.net_correct == 0
+
+
+def test_snapshot_keys_are_copy():
+    session = SessionMetrics()
+    session.record("a", "a", 1.0)
+    snap = session.snapshot(2.0)
+    session.record("b", "b", 3.0)
+    session.record("a", "a", 4.0)
+    assert set(snap.keys) == {"a"}
+    assert snap.keys["a"].hits == 1
 
 
 def test_keystroke_intervals():
@@ -93,5 +149,6 @@ def test_reset():
     session.record("a", "a", 1.0)
     session.reset()
     assert session.correct == 0
+    assert session.net_correct == 0
     assert session.started_at is None
     assert session.keys == {}

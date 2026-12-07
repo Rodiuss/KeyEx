@@ -2,6 +2,11 @@
 
 Модуль не зависит от UI и от системного времени: все отметки времени
 передаются снаружи, что делает расчёты полностью детерминированными в тестах.
+
+Честные WPM/CPM: скорость считается по «чистому прогрессу» (net_correct) —
+числу позиций текста, набранных верно. Повторный набор той же позиции после
+Backspace не раздувает скорость. Точность при этом считается по ВСЕМ нажатиям,
+поэтому ошибки и исправления не «стираются».
 """
 
 from __future__ import annotations
@@ -64,10 +69,15 @@ class KeyStat:
 
 @dataclass(frozen=True)
 class Snapshot:
-    """Снимок метрик сессии для UI и сохранения в БД."""
+    """Снимок метрик сессии для UI и сохранения в БД.
+
+    correct — все верные нажатия (включая повторные после Backspace);
+    net_correct — чистый прогресс: верно набранные позиции текста.
+    """
 
     duration: float
     correct: int
+    net_correct: int
     errors: int
     backspaces: int
     wpm: float
@@ -87,6 +97,7 @@ class SessionMetrics:
         self.started_at: float | None = None
         self.last_event_at: float | None = None
         self.correct = 0
+        self.net_correct = 0
         self.errors = 0
         self.backspaces = 0
         self.intervals: list[float] = []
@@ -108,6 +119,7 @@ class SessionMetrics:
         stat = self.keys.setdefault(expected, KeyStat())
         if is_correct:
             self.correct += 1
+            self.net_correct += 1
             stat.hits += 1
         else:
             self.errors += 1
@@ -117,12 +129,19 @@ class SessionMetrics:
             self.intervals.append(interval)
         return is_correct
 
-    def record_backspace(self, timestamp: float) -> None:
-        """Исправления не «стирают» ошибку — точность считается по всем нажатиям."""
+    def record_backspace(self, timestamp: float, *, was_correct: bool) -> None:
+        """Исправления не «стирают» ошибку — точность считается по всем нажатиям.
+
+        was_correct: был ли стираемый символ набран верно. Только в этом случае
+        откатывается чистый прогресс (net_correct), чтобы повторный набор той же
+        позиции не раздувал WPM/CPM.
+        """
         if self.started_at is None:
             self.started_at = timestamp
         self.last_event_at = timestamp
         self.backspaces += 1
+        if was_correct:
+            self.net_correct = max(0, self.net_correct - 1)
 
     # --- Расчёты ---
 
@@ -134,13 +153,18 @@ class SessionMetrics:
         return Snapshot(
             duration=duration,
             correct=self.correct,
+            net_correct=self.net_correct,
             errors=self.errors,
             backspaces=self.backspaces,
-            wpm=wpm(self.correct, duration),
-            cpm=cpm(self.correct, duration),
+            wpm=wpm(self.net_correct, duration),
+            cpm=cpm(self.net_correct, duration),
             accuracy=accuracy(self.correct, self.errors),
             mean_interval=mean(self.intervals),
-            keys=self.keys,
+            # копия, чтобы снимок не мутировал при последующих нажатиях
+            keys={
+                ch: KeyStat(stat.hits, stat.misses, list(stat.intervals))
+                for ch, stat in self.keys.items()
+            },
         )
 
     def slowest_key(self) -> tuple[str, float] | None:

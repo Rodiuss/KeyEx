@@ -80,8 +80,7 @@ class StatisticsScreen(BaseScreen):
         hits = sum(kp.hits for kp in engine.keys.values())
         acc_line = f"{hits / attempts * 100:.1f}% accuracy" if attempts else "no keystrokes yet"
         n_sessions = storage.session_count(language)
-        best = storage.best_wpm(language)
-        summary = f"{attempts} keystrokes · {acc_line} · {n_sessions} sessions · best WPM {best:.0f}"
+        summary = f"{attempts} keystrokes · {acc_line} · {n_sessions} sessions"
 
         recent = storage.recent_sessions(language, limit=20)
         spark = _sparkline([s["wpm"] for s in reversed(recent)])

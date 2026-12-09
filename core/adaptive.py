@@ -3,6 +3,9 @@
 Модуль не зависит от UI и системного времени. Состояние живёт на уровне
 приложения (по одному экземпляру на язык); сериализация в sqlite3 — через
 export_rows()/load_rows() и core/storage.py (неделя 7).
+
+Пороги/шаги берутся из пресета сложности (core/difficulty.py); по умолчанию
+используется «normal», значения которого совпадают с модульными константами.
 """
 
 from __future__ import annotations
@@ -10,8 +13,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable, Mapping
 
+from core.difficulty import Difficulty, get_difficulty
 from core.generator import ALPHABETS, FREQUENCY_ORDER, INITIAL_KEYS
 
+# Значения пресета «normal» (оставлены как ориентир и для тестов)
 INITIAL_WEIGHT = 0.5
 NEW_KEY_WEIGHT = 0.3
 WEIGHT_GAIN = 0.02
@@ -39,14 +44,28 @@ class KeyProgress:
 
 
 class AdaptiveEngine:
-    def __init__(self, language: str = "en") -> None:
+    def __init__(
+        self,
+        language: str = "en",
+        *,
+        difficulty: Difficulty | None = None,
+    ) -> None:
         if language not in ALPHABETS:
             raise ValueError(f"неподдерживаемый язык: {language!r}")
         self.language = language
+        self.difficulty = difficulty if difficulty is not None else get_difficulty(None)
         self.unlocked: list[str] = list(INITIAL_KEYS[language])
         self.keys: dict[str, KeyProgress] = {
             ch: KeyProgress(weight=INITIAL_WEIGHT) for ch in self.unlocked
         }
+
+    # --- Сложность ---
+
+    def set_difficulty(self, difficulty: Difficulty) -> None:
+        """Сменить сложность без потери накопленного прогресса."""
+        self.difficulty = difficulty
+
+    # --- Состояние ---
 
     @property
     def weights(self) -> dict[str, float]:
@@ -67,11 +86,13 @@ class AdaptiveEngine:
         kp = self.keys.get(ch)
         if kp is None:
             return "default"
-        if kp.weight >= UNLOCK_THRESHOLD:
+        if kp.weight >= self.difficulty.unlock_threshold:
             return "good"
-        if kp.weight >= OK_THRESHOLD:
+        if kp.weight >= self.difficulty.ok_threshold:
             return "ok"
         return "weak"
+
+    # --- События ---
 
     def record(self, expected: str, is_correct: bool) -> None:
         kp = self.keys.get(expected)
@@ -80,14 +101,17 @@ class AdaptiveEngine:
         kp.attempts += 1
         if is_correct:
             kp.hits += 1
-            kp.weight = _clamp(kp.weight + WEIGHT_GAIN)
+            kp.weight = _clamp(kp.weight + self.difficulty.weight_gain)
         else:
             kp.misses += 1
-            kp.weight = _clamp(kp.weight - WEIGHT_PENALTY)
+            kp.weight = _clamp(kp.weight - self.difficulty.weight_penalty)
+
+    # --- Разблокировка ---
 
     def _ready_to_unlock(self) -> bool:
         return all(
-            kp.weight >= UNLOCK_THRESHOLD and kp.attempts >= MIN_ATTEMPTS
+            kp.weight >= self.difficulty.unlock_threshold
+            and kp.attempts >= self.difficulty.min_attempts
             for kp in self.keys.values()
         )
 

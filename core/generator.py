@@ -58,6 +58,7 @@ _CORPUS = {
     young important few public bad able water light word night really mother
     father friend school family student teacher number letter answer reason
     motion nation signal pattern memory practice language simple system
+    quick question quiet zone zero puzzle
     """,
     "ru": """
     и в не на я что он с как а то все она так его но да ты к у же вы за бы по
@@ -72,6 +73,7 @@ _CORPUS = {
     иногда лучше чуть том нельзя такой им более всегда конечно всю между вода
     слово ночь школа семья друг время рука голова окно дорога город работа
     память язык система сигнал упражнение точность скорость клавиша тренер
+    форма файл съезд объезд подъезд
     """,
 }
 

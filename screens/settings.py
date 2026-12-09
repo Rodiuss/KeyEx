@@ -1,10 +1,11 @@
-"""Экран настроек: язык, видимость клавиатуры, тема (с сохранением в sqlite3)."""
+"""Экран настроек: язык, сложность, видимость клавиатуры, тема (хранение в sqlite3)."""
 
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Center, Middle, Vertical
 from textual.widgets import Footer, Label, ListView
 
+from core.difficulty import DIFFICULTIES, DIFFICULTY_ORDER
 from screens.base import BaseScreen
 from widgets import CustomListView, MenuItem
 
@@ -27,6 +28,8 @@ class SettingsScreen(BaseScreen):
     OPTIONS = [
         ("language", "Language", ["en", "ru"],
          {"en": "English", "ru": "Русский"}),
+        ("difficulty", "Difficulty", list(DIFFICULTY_ORDER),
+         {name: DIFFICULTIES[name].title for name in DIFFICULTY_ORDER}),
         ("show_keyboard", "Keyboard", [True, False],
          {True: "Shown", False: "Hidden"}),
         ("theme", "Theme", ["dark", "light", "contrast"],
@@ -69,4 +72,13 @@ class SettingsScreen(BaseScreen):
             item.set_text(f"{title}: {names[new_value]}")
             if key == "theme":
                 self.app.apply_theme()
-            self.app.notify(f"{title}: {names[new_value]}")
+            if key == "difficulty":
+                # обновляем пороги у уже созданных движков (прогресс не сбрасывается)
+                for language in ("en", "ru"):
+                    self.app.engine_for(language)
+                self.app.notify(
+                    f"{names[new_value]} · progress kept",
+                    title="Difficulty",
+                )
+            else:
+                self.app.notify(f"{title}: {names[new_value]}")

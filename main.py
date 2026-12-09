@@ -5,11 +5,13 @@ import atexit
 from textual.app import App
 
 from core.adaptive import AdaptiveEngine
+from core.difficulty import Difficulty, get_difficulty
 from core.storage import Storage
 from screens import MainMenuScreen
 
 DEFAULT_SETTINGS = {
     "language": "en",        # en | ru
+    "difficulty": "normal",  # easy | normal | hard
     "show_keyboard": True,   # видимость клавиатуры на тренировке
     "theme": "dark",         # dark | light | contrast
 }
@@ -100,12 +102,22 @@ class PyKeybrApp(App):
     def on_mount(self) -> None:
         self.push_screen(MainMenuScreen())
 
+    def difficulty(self) -> Difficulty:
+        """Текущий пресет сложности из настроек."""
+        return get_difficulty(self.settings.get("difficulty"))
+
     def engine_for(self, language: str) -> AdaptiveEngine:
-        """AdaptiveEngine для языка: создаётся лениво и восстанавливается из БД."""
+        """AdaptiveEngine для языка: создаётся лениво, восстанавливается из БД.
+
+        Сложность синхронизируется при каждом обращении — смена настройки
+        сразу влияет на пороги, при этом прогресс сохраняется.
+        """
         if language not in self._engines:
-            engine = AdaptiveEngine(language)
+            engine = AdaptiveEngine(language, difficulty=self.difficulty())
             engine.load_rows(self.storage.load_key_rows(language))
             self._engines[language] = engine
+        else:
+            self._engines[language].set_difficulty(self.difficulty())
         return self._engines[language]
 
     def save_engine(self, language: str) -> None:

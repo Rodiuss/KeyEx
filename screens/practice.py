@@ -9,6 +9,7 @@ from textual.events import Key
 from textual.widgets import Footer, Label, Static
 
 from core.adaptive import AdaptiveEngine
+from core.difficulty import Difficulty
 from core.generator import ALPHABETS, PseudowordGenerator
 from core.metrics import SessionMetrics, format_duration
 from screens.base import BaseScreen
@@ -16,9 +17,6 @@ from widgets import KeyboardHeatmap
 
 # (режим, длительность в секундах); F2 переключает по кругу
 MODES = [("quick", 60), ("quick", 120), ("quick", 180), ("target", 0)]
-
-TARGET_ACCURACY = 90.0   # цель по точности для «Целевой тренировки»
-TARGET_MIN_CHARS = 120   # минимум символов перед проверкой цели
 
 
 class PracticeScreen(BaseScreen):
@@ -92,10 +90,13 @@ class PracticeScreen(BaseScreen):
     def on_mount(self) -> None:
         super().on_mount()
         self.language = self.app.settings["language"]
+        self.difficulty: Difficulty = self.app.difficulty()
         # Прогресс (веса + открытые клавиши) живёт на уровне приложения
         self.engine: AdaptiveEngine = self.app.engine_for(self.language)
         self.unlocked = self.engine.unlocked  # общий список: разблокировка видна сразу
-        self.generator = PseudowordGenerator(self.language)
+        self.generator = PseudowordGenerator(
+            self.language, weak_bias=self.difficulty.weak_bias
+        )
         self.mode_index = 0
 
         keyboard = self.query_one("#practice-keyboard", KeyboardHeatmap)
@@ -114,8 +115,14 @@ class PracticeScreen(BaseScreen):
     # ---------- Сессия ----------
 
     def _generate_text(self, words: int = 60) -> str:
-        # веса берутся из движка на каждый вызов: слабые клавиши чаще в новых словах
-        return self.generator.generate_text(self.unlocked, self.engine.weights, words=words)
+        # длина слов и «перекос» в слабые клавиши задаются сложностью
+        return self.generator.generate_text(
+            self.unlocked,
+            self.engine.weights,
+            words=words,
+            min_len=self.difficulty.min_len,
+            max_len=self.difficulty.max_len,
+        )
 
     def _reset_session(self) -> None:
         self.metrics = SessionMetrics()
@@ -217,7 +224,11 @@ class PracticeScreen(BaseScreen):
         if mode == "quick":
             text = f"Quick training · {duration // 60} min"
         else:
-            text = f"Target training · {TARGET_ACCURACY:.0f}% accuracy over {TARGET_MIN_CHARS} chars"
+            text = (
+                f"Target training · {self.difficulty.target_accuracy:.0f}% accuracy "
+                f"over {self.difficulty.target_min_chars} chars"
+            )
+        text += f" · {self.difficulty.title}"
         text += f" · keys {len(self.unlocked)}/{len(ALPHABETS[self.language])}"
         focus = self.engine.weakest_key()
         if focus is not None:
@@ -265,7 +276,11 @@ class PracticeScreen(BaseScreen):
         if mode != "target":
             return
         total = self.metrics.correct + self.metrics.errors
-        if total >= TARGET_MIN_CHARS and self.metrics.snapshot(time.monotonic()).accuracy >= TARGET_ACCURACY:
+        if (
+            total >= self.difficulty.target_min_chars
+            and self.metrics.snapshot(time.monotonic()).accuracy
+            >= self.difficulty.target_accuracy
+        ):
             self._finish("Target reached")
 
     def _finish(self, reason: str) -> None:

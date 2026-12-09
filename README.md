@@ -5,13 +5,6 @@
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue) ![Textual](https://img.shields.io/badge/UI-Textual-8b5cf6) ![Tests](https://img.shields.io/badge/tests-69%20passed-4ade80)
 
-```
- Quick · 1 min · Normal · keys 4/26 · focus: n
- …itten tei nentien tittente nee ittent tintint…
- WPM 42 · CPM 210 · accuracy 96% · errors 3 (⌫ 1) · 0:41
- avg keystroke 285 ms · slowest: n
-```
-
 ## Скачать
 
 | Платформа | Файл | Запуск |
@@ -106,5 +99,3 @@ python -m pytest -q      # 69 passed
 ---
 
 <sub>Стек: Python · Textual · Rich · SQLite · pytest. Вдохновение — keybr.com.</sub>
-
-> Нюансы: редкие буквы (`q`, `z`, `ф`, `ъ`) пока не встречаются в псевдословах; в историю попадают только завершённые сессии.

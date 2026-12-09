@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import sys
 import json
 import os
 import sqlite3
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 DB_FILENAME = "pykeybr.sqlite3"
+APP_DIR_NAME = "KeyEx"
 
 # корень проекта: .../project/core/storage.py -> .../project
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -54,11 +56,24 @@ CREATE INDEX IF NOT EXISTS idx_sessions_lang ON sessions(language, id);
 """
 
 
+def _user_data_dir() -> Path:
+    """Каталог пользовательских данных по правилам ОС."""
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    return base / APP_DIR_NAME
+
+
 def default_db_path() -> Path:
-    """Путь к файлу БД: корень проекта (или PYKEYBR_DB, если задана)."""
+    """Приоритет: PYKEYBR_DB → каталог пользователя (сборка) → корень проекта (dev)."""
     override = os.environ.get("PYKEYBR_DB")
     if override:
         return Path(override).expanduser()
+    if getattr(sys, "frozen", False):        # PyInstaller / Nuitka
+        return _user_data_dir() / DB_FILENAME
     return PROJECT_ROOT / DB_FILENAME
 
 
